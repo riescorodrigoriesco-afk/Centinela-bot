@@ -291,6 +291,8 @@ const esCommands = [
       .addStringOption(o => o.setName("duracion").setDescription("Duración de la cesión").setRequired(true).addChoices(...CESION_CHOICES))
       .addStringOption(o => o.setName("precio").setDescription("Precio de la cesión (ej: 2M). Por defecto gratis")))
     .addSubcommand(s => s.setName("terminar").setDescription("Pedir el fin anticipado de una cesión (mercado abierto, acuerdo de los 2 clubes)")
+      .addUserOption(o => optJugador(o)))
+    .addSubcommand(s => s.setName("revocar").setDescription("Revocar una cesión al momento: el jugador vuelve a su club (staff)")
       .addUserOption(o => optJugador(o))),
 
   new SlashCommandBuilder().setName("traspaso").setDescription("Traspasos de jugadores")
@@ -786,7 +788,7 @@ async function esEjecutarOp(op) {
   const guild = client.guilds.cache.get(op.guildId);
   if (!guild) return { ok: false, msg: "No encuentro el servidor." };
   const contrato = ES_CONTRATO.includes(op.tipo);
-  if (!contrato && !cfg(guild.id).mercadoAbierto) return { ok: false, msg: "El mercado está cerrado." };
+  if (!contrato && !op.forzada && !cfg(guild.id).mercadoAbierto) return { ok: false, msg: "El mercado está cerrado." };
 
   const t = teams(guild.id);
   const r = roster(guild.id);
@@ -1514,6 +1516,14 @@ async function esComandoCesion(interaction) {
     return interaction.reply({ embeds: [embed] });
   }
 
+  if (sub === "revocar") {
+    if (!esPuede(interaction, "staff")) return esSinPermiso(interaction, "staff");
+    const jugador = interaction.options.getUser("jugador");
+    const inf = r[jugador.id];
+    if (!inf?.cesion) return esError(interaction, "Ese jugador no está cedido.");
+    return esIniciarOp(interaction, { tipo: "fin_cesion", forzada: true, jugadorId: jugador.id, origenRoleId: inf.cesion.origenRoleId, destinoRoleId: inf.teamRoleId, precio: 0, values: {}, pasos: [] });
+  }
+
   if (!esPuede(interaction, "director")) return esSinPermiso(interaction, "director");
   if (!cfg(guild.id).mercadoAbierto) return esError(interaction, "El mercado está cerrado. El staff puede abrirlo con /mercado abrir.");
   const user = interaction.options.getUser("jugador");
@@ -1623,7 +1633,7 @@ async function esComandoAyuda(interaction) {
       { name: "👔 /director", value: "`asignar` · `lista` · `quitar`\nQuién dirige cada club. Los directores proponen traspasos y cesiones." },
       { name: "👤 /jugador", value: "`añadir` · `info` · `libres` · `lista` · `modificar` · `quitar`\nInscribir jugadores (libres o en un club, hasta 10 a la vez), ver plantillas y editar datos." },
       { name: "💸 /traspaso", value: "`proponer` — fichar a un jugador (o agente libre); el club vendedor y el jugador aceptan por MD.\n`clausula` — pagas la cláusula y solo el jugador debe aceptar." },
-      { name: "🔄 /cesion", value: "`proponer` · `terminar` · `lista`\nCesiones entre clubes; el fin anticipado necesita el acuerdo de los 2 clubes." },
+      { name: "🔄 /cesion", value: "`proponer` · `terminar` · `revocar` · `lista`\nCesiones entre clubes; el fin anticipado necesita el acuerdo de los 2 clubes; `revocar` (staff) la termina al momento." },
       { name: "✍️ /contrato", value: "`renovar` · `clausula` (subir o bajar) — el jugador acepta por MD.\n`rescindir` — el jugador queda libre al momento." },
       { name: "🛒 /mercado", value: "`abrir` · `cerrar` · `estado` · `fin_temporada` · `revertir`\nTraspasos y cesiones solo con el mercado abierto. `revertir` deshace una operación por su número." },
       { name: "⚙️ /config", value: "`rol_staff` · `rol_ayudante` · `rol_director` · `quitar_rol_…` · `canal_fichajes` · `canal_presupuestos` · `canal_logs` · `nombre_bot` · `ver`\nPermisos, canales y nombre del bot (solo administradores)." }
