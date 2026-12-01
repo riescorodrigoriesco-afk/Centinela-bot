@@ -292,8 +292,10 @@ const esCommands = [
       .addStringOption(o => o.setName("precio").setDescription("Precio de la cesión (ej: 2M). Por defecto gratis")))
     .addSubcommand(s => s.setName("terminar").setDescription("Pedir el fin anticipado de una cesión (mercado abierto, acuerdo de los 2 clubes)")
       .addUserOption(o => optJugador(o)))
-    .addSubcommand(s => s.setName("revocar").setDescription("Revocar una cesión al momento: el jugador vuelve a su club (staff)")
-      .addUserOption(o => optJugador(o))),
+    .addSubcommand(s => s.setName("revocar").setDescription("Revocar la cesión de un jugador de tu club (vuelve al momento)")
+      .addUserOption(o => optJugador(o))
+      .addStringOption(o => o.setName("motivo").setDescription("Motivo").setRequired(true).addChoices(...MOTIVOS))
+      .addStringOption(o => o.setName("detalle").setDescription("Detalle del motivo (opcional)").setMaxLength(200))),
 
   new SlashCommandBuilder().setName("traspaso").setDescription("Traspasos de jugadores")
     .addSubcommand(s => s.setName("clausula").setDescription("Pagar la cláusula de un jugador; el jugador debe aceptar")
@@ -638,7 +640,7 @@ function esTextoCompletada(op, guild, numero, valores, enCanal) {
   else if (op.tipo === "traspaso") cuerpo = `Traspaso: ${J} ficha por ${a} procedente de ${de}${precio ? ` por ${precio}` : ""}.${contrato}`;
   else if (op.tipo === "clausula") cuerpo = `Pago de cláusula: ${J} ficha por ${a} tras pagar su cláusula de ${precio} a ${de}.${contrato}`;
   else if (op.tipo === "cesion") cuerpo = `Cesión: ${J} se va cedido de ${de} a ${a} durante ${op.duracion.charAt(0).toLowerCase()}${op.duracion.slice(1)}${precio ? ` por ${precio}` : ", gratis"}.`;
-  else if (op.tipo === "fin_cesion") cuerpo = `Fin de cesión: ${J} vuelve de ${a} a ${de}.`;
+  else if (op.tipo === "fin_cesion") cuerpo = op.forzada ? `Cesión revocada: ${J} vuelve de ${a} a ${de}. Motivo: ${op.motivo}.` : `Fin de cesión: ${J} vuelve de ${a} a ${de}.`;
   else if (op.tipo === "renovacion") cuerpo = `Renovación: ${J} renueva con ${de}.${contrato}`;
   else cuerpo = `Cambio de cláusula: ${J} tiene nueva cláusula con ${de}: ${op.clausulaAnterior ? esDinero1(op.clausulaAnterior) : "sin cláusula"} → ${cl}.`;
   return `**Operación ${numero} completada**: ${cuerpo}`;
@@ -884,6 +886,7 @@ async function esEjecutarOp(op) {
   const valores = r[op.jugadorId].values || {};
   const texto = esTextoCompletada(op, guild, numero, valores, true);
   await esEnviarCanal(guild, c.transferChannel, texto);
+  if (op.forzada) await esAvisar(op.jugadorId, `🔄 Tu cesión en **${esClubNombre(guild, op.destinoRoleId)}** ha sido revocada. Vuelves a **${esClubNombre(guild, op.origenRoleId)}**. Motivo: **${op.motivo}**.`);
   return { ok: true, numero, texto, textoMD: esTextoCompletada(op, guild, numero, valores, false) };
 }
 
@@ -1517,11 +1520,18 @@ async function esComandoCesion(interaction) {
   }
 
   if (sub === "revocar") {
-    if (!esPuede(interaction, "staff")) return esSinPermiso(interaction, "staff");
+    if (!esPuede(interaction, "director")) return esSinPermiso(interaction, "director");
     const jugador = interaction.options.getUser("jugador");
     const inf = r[jugador.id];
     if (!inf?.cesion) return esError(interaction, "Ese jugador no está cedido.");
-    return esIniciarOp(interaction, { tipo: "fin_cesion", forzada: true, jugadorId: jugador.id, origenRoleId: inf.cesion.origenRoleId, destinoRoleId: inf.teamRoleId, precio: 0, values: {}, pasos: [] });
+    const origen = inf.cesion.origenRoleId;
+    if (!t[origen]?.owners?.includes(interaction.user.id) && !esPuede(interaction, "staff")) {
+      return esError(interaction, "Solo el director del club dueño del jugador puede revocar la cesión.");
+    }
+    const base = interaction.options.getString("motivo");
+    const detalle = interaction.options.getString("detalle");
+    const motivo = base === "Otro" ? detalle || "Otro" : detalle ? `${base} — ${detalle}` : base;
+    return esIniciarOp(interaction, { tipo: "fin_cesion", forzada: true, motivo, jugadorId: jugador.id, origenRoleId: origen, destinoRoleId: inf.teamRoleId, precio: 0, values: {}, pasos: [] });
   }
 
   if (!esPuede(interaction, "director")) return esSinPermiso(interaction, "director");
@@ -1633,7 +1643,7 @@ async function esComandoAyuda(interaction) {
       { name: "👔 /director", value: "`asignar` · `lista` · `quitar`\nQuién dirige cada club. Los directores proponen traspasos y cesiones." },
       { name: "👤 /jugador", value: "`añadir` · `info` · `libres` · `lista` · `modificar` · `quitar`\nInscribir jugadores (libres o en un club, hasta 10 a la vez), ver plantillas y editar datos." },
       { name: "💸 /traspaso", value: "`proponer` — fichar a un jugador (o agente libre); el club vendedor y el jugador aceptan por MD.\n`clausula` — pagas la cláusula y solo el jugador debe aceptar." },
-      { name: "🔄 /cesion", value: "`proponer` · `terminar` · `revocar` · `lista`\nCesiones entre clubes; el fin anticipado necesita el acuerdo de los 2 clubes; `revocar` (staff) la termina al momento." },
+      { name: "🔄 /cesion", value: "`proponer` · `terminar` · `revocar` · `lista`\nCesiones entre clubes; el fin anticipado necesita el acuerdo de los 2 clubes; `revocar` (director del club dueño) la termina al momento con un motivo." },
       { name: "✍️ /contrato", value: "`renovar` · `clausula` (subir o bajar) — el jugador acepta por MD.\n`rescindir` — el jugador queda libre al momento." },
       { name: "🛒 /mercado", value: "`abrir` · `cerrar` · `estado` · `fin_temporada` · `revertir`\nTraspasos y cesiones solo con el mercado abierto. `revertir` deshace una operación por su número." },
       { name: "⚙️ /config", value: "`rol_staff` · `rol_ayudante` · `rol_director` · `quitar_rol_…` · `canal_fichajes` · `canal_presupuestos` · `canal_logs` · `nombre_bot` · `ver`\nPermisos, canales y nombre del bot (solo administradores)." }
