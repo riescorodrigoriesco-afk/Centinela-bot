@@ -37,7 +37,7 @@ if (SELF_URL && process.env.KEEPALIVE !== "off") {
 const {
   Client, GatewayIntentBits, Partials, REST, Routes,
   SlashCommandBuilder, PermissionFlagsBits,
-  ActionRowBuilder, ButtonBuilder, ButtonStyle,
+  ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder,
   ChannelType, EmbedBuilder, ModalBuilder, TextInputBuilder, TextInputStyle
 } = require("discord.js");
 
@@ -142,7 +142,7 @@ async function updateBudgetPanel(guild) {
   const allTeams = teams(guild.id);
   const lines = Object.values(allTeams)
     .sort((a, b) => b.budget - a.budget)
-    .map(t => `🏆 <@&${t.roleId}> — 💵 **${formatMoney(t.budget)}**`);
+    .map(t => `${esEscudo(guild, t.roleId)} ${esClubNombre(guild, t.roleId)} — 💵 **${formatMoney(t.budget)}**`);
 
   const embed = new EmbedBuilder()
     .setTitle("💰 PRESUPUESTOS DE CLUBES")
@@ -181,7 +181,8 @@ const esCommands = [
       .addRoleOption(o => o.setName("rol").setDescription("Rol del club").setRequired(true))
       .addStringOption(o => o.setName("presupuesto").setDescription("Presupuesto inicial (ej: 50M). Por defecto 50M"))
       .addUserOption(o => o.setName("director").setDescription("Director del club (opcional)"))
-      .addUserOption(o => o.setName("director2").setDescription("Segundo director (opcional)")))
+      .addUserOption(o => o.setName("director2").setDescription("Segundo director (opcional)"))
+      .addStringOption(o => o.setName("escudo").setDescription("Emoji del servidor para el escudo (opcional)").setMaxLength(60)))
     .addSubcommand(s => s.setName("presupuesto").setDescription("Modificar el presupuesto de un club")
       .addRoleOption(o => optClub(o))
       .addStringOption(o => o.setName("accion").setDescription("Qué quieres hacer").setRequired(true)
@@ -191,6 +192,9 @@ const esCommands = [
     .addSubcommand(s => s.setName("info").setDescription("Ver la información de un club")
       .addRoleOption(o => optClub(o)))
     .addSubcommand(s => s.setName("lista").setDescription("Ver todos los clubes registrados"))
+    .addSubcommand(s => s.setName("escudo").setDescription("Poner el escudo (emoji) de un club")
+      .addRoleOption(o => optClub(o))
+      .addStringOption(o => o.setName("emoji").setDescription("Emoji del servidor para el escudo").setRequired(true).setMaxLength(60)))
     .addSubcommand(s => s.setName("renombrar").setDescription("Cambiar el nombre de un club")
       .addRoleOption(o => optClub(o))
       .addStringOption(o => o.setName("nombre").setDescription("Nuevo nombre").setRequired(true).setMaxLength(100)))
@@ -401,8 +405,56 @@ const ES_TITULOS = { traspaso: "Propuesta de traspaso", clausula: "Pago de cláu
 const ES_TIPOS = { traspaso: "Traspaso", clausula: "Cláusula pagada", cesion: "Cesión", fin_cesion: "Fin de cesión", renovacion: "Renovación", cambio_clausula: "Cambio de cláusula" };
 const ES_CONTRATO = ["renovacion", "cambio_clausula"]; // no cambian de club ni necesitan mercado abierto
 
+// nombre sin títulos (emojis, estrellas, medallas) ni puntos: "• C.D Torija • ⭐🥇" -> "C.D Torija"
+function esLimpiar(nombre) {
+  return String(nombre).replace(/[\p{Extended_Pictographic}\p{Emoji_Presentation}\uFE0F\u200D•·]/gu, "").replace(/\s+/g, " ").trim() || String(nombre).trim();
+}
 function esClubNombre(guild, roleId) {
-  return guild?.roles.cache.get(roleId)?.name || "club eliminado";
+  const n = guild?.roles.cache.get(roleId)?.name;
+  return n ? esLimpiar(n) : "club eliminado";
+}
+function esEscudo(guild, roleId) {
+  return (guild && teams(guild.id)[roleId]?.escudo) || "🛡️";
+}
+// escudos: solo emojis personalizados de este servidor
+async function esEmojisServidor(guild) {
+  const col = await (guild.emojis?.fetch?.() ?? Promise.resolve(guild.emojis?.cache)).catch(() => guild.emojis?.cache);
+  return col ? [...col.values()] : [];
+}
+function esEmojiTexto(e) {
+  return `<${e.animated ? "a" : ""}:${e.name}:${e.id}>`;
+}
+async function esEscudoValido(guild, texto) {
+  const m = /^<a?:\w+:(\d+)>$/.exec(String(texto).trim());
+  if (!m) return false;
+  return (await esEmojisServidor(guild)).some(e => e.id === m[1]);
+}
+async function esSelectorEscudo(guild, roleId) {
+  const emojis = (await esEmojisServidor(guild)).slice(0, 100);
+  const filas = [];
+  for (let i = 0; i < emojis.length; i += 25) {
+    filas.push(new ActionRowBuilder().addComponents(
+      new StringSelectMenuBuilder().setCustomId(`es_esc:${roleId}:${i / 25}`)
+        .setPlaceholder(emojis.length > 25 ? `Elige el escudo (${i + 1}-${Math.min(i + 25, emojis.length)})` : "Elige el escudo del club")
+        .addOptions(emojis.slice(i, i + 25).map(e => ({ label: e.name.slice(0, 100), value: esEmojiTexto(e), emoji: { id: e.id, name: e.name, animated: !!e.animated } })))
+    ));
+  }
+  return filas;
+}
+async function esGuardarEscudo(interaction, roleId, emoji, viaModal) {
+  if (!esPuede(interaction, "staff")) return esSinPermiso(interaction, "staff");
+  const guild = interaction.guild;
+  const t = teams(guild.id);
+  if (!t[roleId]) return interaction.reply({ content: "❌ Ese club ya no existe.", ephemeral: true });
+  emoji = String(emoji).trim();
+  if (!(await esEscudoValido(guild, emoji))) return interaction.reply({ content: "❌ El escudo tiene que ser un emoji de este servidor.", ephemeral: true });
+  t[roleId].escudo = emoji;
+  saveTeams(guild.id, t);
+  await updateBudgetPanel(guild);
+  return interaction.update({ content: `✅ Escudo de **${esClubNombre(guild, roleId)}**: ${emoji}`, components: [] });
+}
+function esClubEscudo(guild, roleId) {
+  return `${esEscudo(guild, roleId)} ${esClubNombre(guild, roleId)}`;
 }
 function esTieneRol(member, ids) {
   return (ids || []).some(id => member?.roles?.cache?.has(id));
@@ -571,7 +623,7 @@ function esPuntos(n) {
   return String(Math.round(Number(n) || 0)).replace(/\B(?=(\d{3})+(?!\d))/g, ".");
 }
 function esTextoCompletada(op, guild, numero, valores, enCanal) {
-  const club = id => (enCanal ? `<@&${id}>` : `**${esClubNombre(guild, id)}**`);
+  const club = id => (enCanal ? `**${esClubEscudo(guild, id)}**` : `**${esClubNombre(guild, id)}**`);
   const J = `<@${op.jugadorId}>`;
   const de = op.origenRoleId ? club(op.origenRoleId) : null;
   const a = club(op.destinoRoleId);
@@ -587,12 +639,7 @@ function esTextoCompletada(op, guild, numero, valores, enCanal) {
   else if (op.tipo === "fin_cesion") cuerpo = `Fin de cesión: ${J} vuelve de ${a} a ${de}.`;
   else if (op.tipo === "renovacion") cuerpo = `Renovación: ${J} renueva con ${de}.${contrato}`;
   else cuerpo = `Cambio de cláusula: ${J} tiene nueva cláusula con ${de}: ${op.clausulaAnterior ? esDinero1(op.clausulaAnterior) : "sin cláusula"} → ${cl}.`;
-  let extra = "";
-  if (enCanal && ["traspaso", "clausula", "cesion"].includes(op.tipo)) {
-    const partes = [precio ? `(por ${precio})` : null, op.tipo === "cesion" ? `(${op.duracion.toLowerCase()})` : temp ? `(${temp} temporada${temp === "1" ? "" : "s"})` : null].filter(Boolean);
-    extra = `\n${J}: ${de ? `${de} ➡️ ` : "➡️ "}${a}${partes.length ? " " + partes.join(" ") : ""}`;
-  }
-  return `**Operación ${numero} completada**: ${cuerpo}${extra}`;
+  return `**Operación ${numero} completada**: ${cuerpo}`;
 }
 function esBotonesOferta(id) {
   return new ActionRowBuilder().addComponents(
@@ -1003,7 +1050,7 @@ async function esComandoClub(interaction) {
   if (sub === "presupuestos") {
     const lineas = Object.values(t)
       .sort((a, b) => b.budget - a.budget)
-      .map((club, i) => `**${i + 1}.** ${esClubNombre(guild, club.roleId)} — <@&${club.roleId}>\n💰 Saldo: **${esPuntos(club.budget)}**`);
+      .map((club, i) => `**${i + 1}.** ${esClubNombre(guild, club.roleId)} — ${esEscudo(guild, club.roleId)}\n💰 Saldo: **${esPuntos(club.budget)}**`);
     const embed = new EmbedBuilder().setTitle("💰 Presupuestos de los clubes")
       .setDescription(esLista(lineas.map(l => l + "\n"), "Todavía no hay clubes. Usa /club crear."));
     return interaction.reply({ embeds: [embed] });
@@ -1026,20 +1073,36 @@ async function esComandoClub(interaction) {
     const club = t[role.id];
     if (!club) return esError(interaction, "Ese rol no es un club registrado.");
     const r = roster(guild.id);
-    const propios = Object.values(r).filter(i => i.teamRoleId === role.id && !i.cesion).length;
-    const cedidosAqui = Object.values(r).filter(i => i.teamRoleId === role.id && i.cesion).length;
-    const cedidosFuera = Object.values(r).filter(i => i.cesion?.origenRoleId === role.id).length;
+    await interaction.deferReply();
+    const md = x => String(x).replace(/([_*~`|\\])/g, "\\$1");
+    const nombreDe = async id => md((await guild.members.fetch(id).catch(() => null))?.user?.username || (await client.users.fetch(id).catch(() => null))?.username || id);
+    const corto = d => String(d).replace(/temporadas?/i, "temp.");
+    const filas = Object.entries(r).filter(([, i]) => i.teamRoleId === role.id);
+    const fuera = Object.entries(r).filter(([, i]) => i.cesion?.origenRoleId === role.id);
+    const lineasPlantilla = await Promise.all(filas.map(async ([id, i]) => {
+      const v = i.values || {};
+      const temp = v.temporadas ? `${String(v.temporadas).replace(/^T/, "")} temp.` : "—";
+      const cl = v.clausula ? esDinero1(v.clausula) : "—";
+      const ced = i.cesion ? ` **(CEDIDO de ${esClubNombre(guild, i.cesion.origenRoleId)}, ${corto(i.cesion.duracion)})**` : "";
+      return `• **${await nombreDe(id)}** | Contrato: ${temp} | Cláusula: ${cl}${ced}`;
+    }));
+    const lineasFuera = await Promise.all(fuera.map(async ([id, i]) =>
+      `• ${await nombreDe(id)} | Destino: ${esClubNombre(guild, i.teamRoleId)} | Duración: ${corto(i.cesion.duracion)}`));
+    const duenos = club.owners?.length ? (await Promise.all(club.owners.map(nombreDe))).join(", ") : "Sin director";
+    const partes = [
+      `**Propietario**: ${duenos}`,
+      `**Presupuesto**: ${esPuntos(club.budget)}`,
+      "",
+      `👥 **Jugadores en plantilla (${filas.length})**`,
+      esLista(lineasPlantilla, "Sin jugadores.")
+    ];
+    if (lineasFuera.length) partes.push("", `➡️ **Jugadores cedidos (propiedad del club)**`, esLista(lineasFuera, "—"));
     const embed = new EmbedBuilder()
-      .setTitle(`🏆 ${role.name}`)
-      .setDescription(`<@&${role.id}>`)
-      .addFields(
-        { name: "💵 Presupuesto", value: formatMoney(club.budget), inline: true },
-        { name: "👥 Jugadores", value: String(propios), inline: true },
-        { name: "🔄 Cedidos", value: `${cedidosAqui} en el club · ${cedidosFuera} fuera`, inline: true },
-        { name: "👑 Director(es)", value: club.owners?.length ? club.owners.map(id => `<@${id}>`).join(", ") : "Sin director" }
-      )
-      .setFooter({ text: "Plantilla completa: /jugador lista" });
-    return interaction.reply({ embeds: [embed] });
+      .setColor(0x1f6feb)
+      .setTitle(`${esEscudo(guild, role.id)} PLANTILLA OFICIAL: ${esClubNombre(guild, role.id)}`)
+      .setDescription(partes.join("\n").slice(0, 4000))
+      .setFooter({ text: `Role ID: ${role.id}` });
+    return interaction.editReply({ embeds: [embed] });
   }
 
   if (!esPuede(interaction, "staff")) return esSinPermiso(interaction, "staff");
@@ -1054,11 +1117,15 @@ async function esComandoClub(interaction) {
     const directores = [interaction.options.getUser("director"), interaction.options.getUser("director2")].filter(Boolean);
     if (directores.some(u => u.bot)) return esError(interaction, "Un bot no puede ser director.");
     const owners = [...new Set(directores.map(u => u.id))];
-    t[role.id] = { roleId: role.id, budget: presupuesto, owners };
+    const escudo = interaction.options.getString("escudo")?.trim();
+    if (escudo && !(await esEscudoValido(guild, escudo))) return esError(interaction, "El escudo tiene que ser un emoji de este servidor.");
+    t[role.id] = { roleId: role.id, budget: presupuesto, owners, ...(escudo ? { escudo } : {}) };
     saveTeams(guild.id, t);
     await updateBudgetPanel(guild);
+    const selector = escudo ? [] : await esSelectorEscudo(guild, role.id);
     return interaction.reply({
-      content: `✅ Club <@&${role.id}> creado con **${formatMoney(presupuesto)}**${owners.length ? `. Director(es): ${owners.map(id => `<@${id}>`).join(", ")}` : ""}.`,
+      content: `✅ Club **${esClubNombre(guild, role.id)}** creado con **${formatMoney(presupuesto)}**${owners.length ? `. Director(es): ${owners.map(id => `<@${id}>`).join(", ")}` : ""}.${escudo ? ` Escudo: ${escudo}` : selector.length ? "\n🛡️ Elige el escudo del club (emojis del servidor):" : "\n⚠️ Este servidor no tiene emojis personalizados para usar de escudo; sube los escudos como emojis y usa /club escudo."}`,
+      components: selector,
       ephemeral: true
     });
   }
@@ -1076,6 +1143,16 @@ async function esComandoClub(interaction) {
     saveTeams(guild.id, t);
     await updateBudgetPanel(guild);
     return interaction.reply({ content: `✅ <@&${role.id}> ahora tiene **${formatMoney(t[role.id].budget)}**.`, ephemeral: true });
+  }
+
+  if (sub === "escudo") {
+    const emoji = interaction.options.getString("emoji").trim();
+    if (!t[role.id]) return esError(interaction, "Ese rol no es un club registrado.");
+    if (!(await esEscudoValido(guild, emoji))) return esError(interaction, "El escudo tiene que ser un emoji de este servidor (el emoji, no el nombre).");
+    t[role.id].escudo = emoji;
+    saveTeams(guild.id, t);
+    await updateBudgetPanel(guild);
+    return interaction.reply({ content: `✅ Escudo de **${esClubNombre(guild, role.id)}**: ${emoji}`, ephemeral: true });
   }
 
   if (sub === "renombrar") {
@@ -1542,7 +1619,7 @@ async function esComandoAyuda(interaction) {
   const embed = new EmbedBuilder()
     .setTitle("📖 Comandos del bot")
     .addFields(
-      { name: "🏆 /club", value: "`crear` · `presupuesto` · `presupuestos` · `info` · `lista` · `renombrar` · `eliminar`\nCrear y gestionar clubes y sus presupuestos." },
+      { name: "🏆 /club", value: "`crear` · `presupuesto` · `presupuestos` · `info` · `lista` · `escudo` · `renombrar` · `eliminar`\nCrear y gestionar clubes y sus presupuestos." },
       { name: "👔 /director", value: "`asignar` · `lista` · `quitar`\nQuién dirige cada club. Los directores proponen traspasos y cesiones." },
       { name: "👤 /jugador", value: "`añadir` · `info` · `libres` · `lista` · `modificar` · `quitar`\nInscribir jugadores (libres o en un club, hasta 10 a la vez), ver plantillas y editar datos." },
       { name: "💸 /traspaso", value: "`proponer` — fichar a un jugador (o agente libre); el club vendedor y el jugador aceptan por MD.\n`clausula` — pagas la cláusula y solo el jugador debe aceptar." },
@@ -1558,6 +1635,10 @@ async function esComandoAyuda(interaction) {
 async function manejarComandosES(interaction) {
   if (interaction.isButton() && /^es_(ok|no|reneg):/.test(interaction.customId)) {
     await esBotonOp(interaction);
+    return true;
+  }
+  if (interaction.isStringSelectMenu() && interaction.customId.startsWith("es_esc:")) {
+    await esGuardarEscudo(interaction, interaction.customId.split(":")[1], interaction.values[0], false);
     return true;
   }
   if (interaction.isModalSubmit() && interaction.customId.startsWith("es_mod:")) {
